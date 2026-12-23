@@ -11,4 +11,6 @@ bool vinylCoverStart(int w, int h);
 void vinylCoverBlock(int x, int y, int w, int h, const uint16_t *rgb565);
 void vinylCoverDone();
 void vinylSetPlaying(bool playing);            // spins up / spins down
+void vinylShowClock();                         // idle: the record as an analog clock
 void vinylStop();                              // hand the panel back (messages, blank)
+void vinylSetBrightness(uint8_t b);            // 0 = screen off. waits out a frame mid-draw

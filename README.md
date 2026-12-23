@@ -10,7 +10,7 @@ relearn this next time.
 
 Right now it connects to WiFi through a setup portal, pulls the now-playing track from
 Spotify, and shows it as a spinning record on the LED panel with the album cover as the
-label in the middle.
+label in the middle. When nothing's playing the record turns into a clock.
 
 ## Hardware
 
@@ -22,6 +22,9 @@ label in the middle.
   cable goes straight to that, never through the ESP32.
 - 15 female-to-female jumpers from the panel's input socket (JIN) to the ESP32 pins. No
   breadboard, the board is too wide for one anyway.
+- A 16 mm momentary metal push button in the side of the case. Once the back's on nobody
+  can reach BOOT, so this is her only button. Tap it to turn the screen off or back on,
+  hold it 3 seconds to reopen the setup portal.
 
 ### Panel wiring
 
@@ -39,6 +42,32 @@ all go on the top row and the control wires on the bottom row.
 | GND | GND | LAT | D4 |
 | | | OE | D15 |
 
+### Side button wiring
+
+Two wires, no resistor. The ESP32 has a pull-up built in on that pin.
+
+| Button | ESP32 |
+|---|---|
+| one lug | D32 |
+| other lug | any free GND (or the - side of the screw terminal if they're all taken) |
+
+It's a plain switch so it doesn't matter which lug goes where. If it has three lugs, use
+COM and NO. Easiest way: cut a female-female jumper in half, solder the cut ends to the
+lugs with heat shrink over them, and push the plug ends onto the pins. The firmware still listens
+to BOOT too, so either one works. To test before the button shows up, touch a jumper
+between D32 and GND.
+
+What it does:
+
+- Tap (let go within a second): screen off, tap again for on. It's just brightness 0, the
+  board keeps checking Spotify behind it, so the cover's already current when it comes
+  back. Not saved, so if the power cuts out it comes back on.
+- Hold 3 seconds: setup portal, same as BOOT. Turns the screen on first if it was off.
+- Anything between 1 and 3 seconds does nothing, so giving up on a hold doesn't flip the screen.
+- The buttons get read in their own little task every 10 ms. Before that they were only
+  checked between Spotify requests, so a quick tap mid-request would've been missed.
+  Timings are `TAP_MAX_MS` and `HOLD_MS` at the top of `src/main.cpp`.
+
 ## The stack
 
 - VS Code with the PlatformIO extension. PlatformIO is what handles the ESP32 compiler,
@@ -55,7 +84,7 @@ all go on the top row and the control wires on the bottom row.
 ```
 platformio.ini            board, port, libraries, and the two build targets
 src/main.cpp              the real firmware (target "esp32dev"): wifi, spotify, cover download
-src/vinyl.cpp             draws the record: grooves, shine, the cover label, the corner signature
+src/vinyl.cpp             draws the record: grooves, shine, the cover label, the clock, the corner heart
 include/vinyl.h           what main.cpp can ask vinyl.cpp to do
 src/panel_test.cpp        panel wiring test, colours + border + pixel sweep (target "paneltest")
 include/panel_pins.h      which ESP32 pin goes to which panel pin
@@ -112,7 +141,7 @@ This is the part that confused me, so writing it down:
   The Client ID being public is fine, that's how PKCE is meant to work.
 - To link an account: open https://zakiaminn.github.io/SpotifyVinylCode/, tap Link
   Spotify, Agree. The page shows "Linked as <name>" and a link code (the refresh token).
-- To get that code onto the board: hold BOOT for 3 seconds, join the "Vinyl-Setup" WiFi
+- To get that code onto the board: hold the side button for 3 seconds, join the "Vinyl-Setup" WiFi
   on a phone, tap Setup, paste the code into "Spotify link code", Save, Exit.
 - The board saves the code in flash. Spotify can hand back a new one each time the board
   refreshes, and the board saves that too. So the code only lives in one place: the board.
@@ -133,7 +162,8 @@ This is the part that confused me, so writing it down:
 4. WiFi setup portal. Ripped out the hardcoded WiFi and put in WiFiManager. Now if the
    board can't connect (like when it's at a new place) it makes its own hotspot called
    "Vinyl-Setup". You join it from a phone, pick your network, done. No reflashing. To
-   reopen the portal later, hold the BOOT button for 3 seconds while it's running.
+   reopen the portal later, hold the BOOT button for 3 seconds while it's running. Later
+   I added the side button (D32) that does the same thing, since BOOT ends up sealed in the case.
 5. Spotify link page + PKCE. Dropped the Client Secret, the refresh token moved from the
    code into flash, and it's set through the portal using the code from the link page.
 6. LED panel. Wired it, proved the wiring with the panel test, then the main firmware
@@ -144,16 +174,24 @@ This is the part that confused me, so writing it down:
    around the grooves at 8 RPM so you can tell it's spinning. It spins up when you hit
    play and coasts to a stop when you pause, like a turntable. The drawing runs on the
    ESP32's second core, so checking Spotify every 5 seconds never makes it stutter.
-8. The personal bit. A tiny heart and "z" in the top right corner (the one spot the
+8. The personal bit. A tiny heart in the top right corner (the one spot the
    record doesn't cover), and "made with love, - z" for 4 seconds every time it powers on.
+9. The clock. When nothing's playing (or it's been paused for a minute) the record gets a
+   baby pink label with yellow hands and hour marks, her favourite colours. The time comes off the internet
+   once it's on WiFi, so there's nothing to set. If it can't get the time yet you just see
+   the face with no hands. Podcasts and local files show the clock too, since there's no
+   album cover to draw.
 
 ### Tweaking the look
 
 Everything is at the top of `src/vinyl.cpp`: `VINYL_BASE` and `GROOVE_DEPTH` for the
 vinyl, `SHINE` for the reflection, `STREAK` and `STREAK_WIDTH` for the moving light,
 `RPM` for spin speed, `SHARPEN` for how crisp the cover text is. Overall brightness is
-`BRIGHTNESS` at the top of `src/main.cpp`. The startup message is the `showMessage` line
-in `setup()`, and the corner heart and z are drawn as little `#`/`.` grids in `vinyl.cpp`.
+`BRIGHTNESS` at the top of `src/main.cpp`. The clock colours are the `CLOCK_` lines in
+`vinyl.cpp`, and `PAUSED_CLOCK_MS` in `main.cpp` is how long it stays paused before the clock
+takes over. The clock is set to UK time (`TIMEZONE` in `main.cpp`), so it'll look 5+ hours
+off when I test it in Canada. It switches to BST and back by itself. The startup message is the `showMessage` line
+in `setup()`, and the corner heart is drawn as a little `#`/`.` grid in `vinyl.cpp`.
 
 ## Stuff that tripped me up
 
@@ -168,7 +206,8 @@ Notes so future me doesn't waste time on the same things:
 - Do NOT hold the BOOT button while resetting or powering on the board. That drops the
   chip into firmware-download mode instead of running the app, which is why the setup
   portal didn't open the first time I tried. Hold BOOT for 3 seconds while it's already
-  running instead.
+  running instead. That's also why the side button is on D32 and not wired to BOOT's
+  pin: if she's holding it while plugging in, nothing weird happens.
 - The panel has two sockets. Wires go into JIN (the arrows on the back point away from it),
   not JOUT. Data into JOUT goes nowhere.
 - On my panel the D pin is printed as "GND" on the board. It isn't ground (checked with a
@@ -200,4 +239,5 @@ Client ID.
 - Power the ESP32 from the brick too (brick + to VIN, - to GND), so it runs without the Mac.
 - Get her to link her Spotify (send her the link page) and paste her code in through the portal.
 - Solder the jumpers so nothing rattles loose in shipping.
+- Fit the 16 mm side button (D32 to GND) in the hole on the right side of the case.
 - Print the enclosure and hide the back so all she deals with is power and WiFi.

@@ -1,5 +1,6 @@
 #include "vinyl.h"
 #include <math.h>
+#include <time.h>
 
 // ---- look. tweak these on the real panel ----
 // vinyl shades are "how bright it looks" (0-255). VINYL_GAMMA pushes them darker on top
@@ -18,6 +19,17 @@
 #define SHARPEN       0.6f    // crisper text on the label. 0 = off, ~1 = strong
 #define FRAME_MS     33       // ~30fps
 
+// ---- idle clock. same record, with a plain label and hands ----
+struct Rgb { uint8_t r, g, b; };
+// baby pink and yellow, her favourites. the two are about as bright as each other, so the
+// hands get a dark outline or they'd melt into the label
+#define CLOCK_OUTLINE 1.0f    // outline thickness in pixels
+static const Rgb CLOCK_LABEL = {235, 150, 175};  // baby pink
+static const Rgb CLOCK_MARKS = {255, 205, 40};   // hour marks on the rim
+static const Rgb CLOCK_HANDS = {255, 215, 40};   // hour + minute
+static const Rgb CLOCK_SECS  = {255, 250, 240};  // second hand
+static const Rgb CLOCK_EDGE  = {40, 8, 20};      // the outline
+
 static const float CX = 31.5f, CY = 31.5f;   // panel centre, between the middle 4 pixels
 static const float R_DISC  = 31.6f;
 static const float R_LABEL = 20.5f;          // label = 41px across
@@ -26,7 +38,8 @@ static const float TWO_PI_F = 6.2831853f;
 
 static MatrixPanel_I2S_DMA *panel = nullptr;
 static SemaphoreHandle_t lock;               // only one thing draws on the panel at a time
-static bool active = false;                  // record mode on/off
+enum Mode { OFF, RECORD, CLOCK };
+static Mode mode = OFF;                      // what the render task is drawing
 static bool needsBackground = false;
 static volatile bool playing = false;
 static uint8_t label[LABEL_PX][LABEL_PX][3]; // cover shrunk to label size, RGB888
@@ -98,21 +111,19 @@ static void labelColor(float dx, float dy, float out[3]) {
   }
 }
 
-// label + its soft edge + spindle hole. only redrawn when the cover changes
+// label + its soft edge. only redrawn when the cover changes
 static void drawLabel() {
   const int lo = (int)(CX - R_LABEL - 1), hi = (int)(CX + R_LABEL + 2);
   for (int y = lo; y <= hi; y++) {
     for (int x = lo; x <= hi; x++) {
       float dx = x - CX, dy = y - CY, r = sqrtf(dx * dx + dy * dy);
       if (r >= R_LABEL + 0.5f) continue;
-      float col[3] = {0, 0, 0};                      // spindle hole stays black
-      if (r >= 1.2f) {
-        labelColor(dx, dy, col);
-        float t = R_LABEL + 0.5f - r;
-        if (t < 1.0f) {                              // blend into the vinyl at the edge
-          float vin = gammaLut[clamp8(vinylShade(dx, dy, r))];
-          for (int i = 0; i < 3; i++) col[i] = col[i] * t + vin * (1 - t);
-        }
+      float col[3];
+      labelColor(dx, dy, col);
+      float t = R_LABEL + 0.5f - r;
+      if (t < 1.0f) {                                // blend into the vinyl at the edge
+        float vin = gammaLut[clamp8(vinylShade(dx, dy, r))];
+        for (int i = 0; i < 3; i++) col[i] = col[i] * t + vin * (1 - t);
       }
       panel->drawPixelRGB888(x, y, clamp8(col[0]), clamp8(col[1]), clamp8(col[2]));
     }
@@ -120,10 +131,15 @@ static void drawLabel() {
 }
 
 // the vinyl ring, with the streaks at the record's current angle
-static void drawVinyl(uint8_t turn) {
+// full = also blank everything off the record (after a message). otherwise only the ring is
+// touched, so the corner heart is never wiped and redrawn mid-frame (that flickered)
+static void drawVinyl(uint8_t turn, bool full) {
   for (int y = 0; y < 64; y++) {
     for (int x = 0; x < 64; x++) {
-      if (!vinylBase[y][x] && !vinylEdge[y][x]) { panel->drawPixelRGB888(x, y, 0, 0, 0); continue; }
+      if (!vinylBase[y][x] && !vinylEdge[y][x]) {   // off the record
+        if (full) panel->drawPixelRGB888(x, y, 0, 0, 0);
+        continue;
+      }
       if (!vinylBase[y][x]) continue;                // inside the label
       int v = vinylBase[y][x] + streakLut[(uint8_t)(pixAngle[y][x] - turn)] * vinylEdge[y][x] / 255;
       uint8_t g = gammaLut[v > 255 ? 255 : v];
@@ -132,9 +148,8 @@ static void drawVinyl(uint8_t turn) {
   }
 }
 
-// little signature in the top-right corner, the one spot the record doesn't reach
+// little heart in the top-right corner, the one spot the record doesn't reach
 static const char *HEART[] = {".#.#.", "#####", "#####", ".###.", "..#.."};
-static const char *LETTER_Z[] = {"####", "..#.", ".#..", "#...", "####"};
 
 static void drawPattern(const char *rows[], int x0, int y0, uint8_t r, uint8_t g, uint8_t b) {
   for (int y = 0; y < 5; y++)
@@ -143,14 +158,69 @@ static void drawPattern(const char *rows[], int x0, int y0, uint8_t r, uint8_t g
 }
 
 static void drawSignature() {
-  drawPattern(HEART, 53, 1, 200, 40, 60);            // soft pink-red
-  drawPattern(LETTER_Z, 59, 1, 140, 110, 100);       // dim warm white
+  drawPattern(HEART, 58, 1, 200, 40, 60);            // soft pink-red
+}
+
+// how much of a pixel a hand covers, 0-1. the hand starts at the centre and points at
+// `turn` (0-1 clockwise from 12), and the soft edge is what keeps it smooth at an angle
+static float handCover(float dx, float dy, float turn, float len, float halfWidth) {
+  float a = turn * TWO_PI_F, hx = sinf(a), hy = -cosf(a);
+  float along = dx * hx + dy * hy;
+  along = along < 0 ? 0 : along > len ? len : along;
+  float ex = dx - along * hx, ey = dy - along * hy;
+  float c = halfWidth + 0.5f - sqrtf(ex * ex + ey * ey);
+  return c < 0 ? 0 : c > 1 ? 1 : c;
+}
+
+static void blend(float col[3], const Rgb &c, float amount) {
+  col[0] += (c.r - col[0]) * amount;
+  col[1] += (c.g - col[1]) * amount;
+  col[2] += (c.b - col[2]) * amount;
+}
+
+// every pixel gets worked out fully and written once, so the hands never flicker
+static void drawClock(time_t now) {
+  bool synced = now > 1700000000;                    // before the first time sync it's 1970, so no hands yet
+  struct tm t;
+  localtime_r(&now, &t);
+  float sec = t.tm_sec / 60.0f;
+  float minute = (t.tm_min + sec) / 60.0f;
+  float hour = (t.tm_hour % 12 + minute) / 12.0f;
+
+  for (int y = 0; y < 64; y++) {
+    for (int x = 0; x < 64; x++) {
+      if (!vinylBase[y][x] && !vinylEdge[y][x]) continue;   // off the record, leave the heart alone
+      float dx = x - CX, dy = y - CY, r = sqrtf(dx * dx + dy * dy);
+      float vin = gammaLut[vinylBase[y][x] ? vinylBase[y][x] : clamp8(vinylShade(dx, dy, r))];
+      float col[3] = {vin, vin, vin};
+      float t1 = R_LABEL + 0.5f - r;
+      if (t1 > 0) blend(col, CLOCK_LABEL, t1 < 1 ? t1 : 1);
+
+      // hour marks: bars at 12, 3, 6 and 9, and 2x2 dots snapped to whole pixels for the rest
+      int spoke = (int)roundf(atan2f(dx, -dy) / TWO_PI_F * 12.0f);
+      float a = spoke / 12.0f * TWO_PI_F;
+      bool mark;
+      if (spoke % 3 == 0) mark = fabsf(dx * cosf(a) + dy * sinf(a)) < 1.0f && r >= 25.5f && r <= 30.5f;
+      else mark = fabsf(dx - roundf(28 * sinf(a))) < 1.0f && fabsf(dy + roundf(28 * cosf(a))) < 1.0f;
+      if (mark) blend(col, CLOCK_MARKS, 1);
+
+      if (synced) {
+        blend(col, CLOCK_SECS, handCover(dx, dy, sec, 24.0f, 0.5f));   // under the others so it can't tint them
+        blend(col, CLOCK_EDGE, handCover(dx, dy, hour, 13.5f, 1.3f + CLOCK_OUTLINE));
+        blend(col, CLOCK_EDGE, handCover(dx, dy, minute, 23.0f, 0.8f + CLOCK_OUTLINE));
+        blend(col, CLOCK_HANDS, handCover(dx, dy, hour, 13.5f, 1.3f));
+        blend(col, CLOCK_HANDS, handCover(dx, dy, minute, 23.0f, 0.8f));
+      }
+      panel->drawPixelRGB888(x, y, clamp8(col[0]), clamp8(col[1]), clamp8(col[2]));
+    }
+  }
 }
 
 static void renderTask(void *) {
   TickType_t lastWake = xTaskGetTickCount();
   uint32_t prevMs = millis();
   int drawnTurn = -1;
+  time_t drawnSec = 0;
   for (;;) {
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(FRAME_MS));
     uint32_t now = millis();
@@ -165,12 +235,28 @@ static void renderTask(void *) {
     uint8_t turn = (uint8_t)(angle / TWO_PI_F * 256.0f);   // clockwise, y points down
 
     xSemaphoreTake(lock, portMAX_DELAY);
-    if (active) {
-      if (needsBackground) { drawLabel(); drawnTurn = -1; needsBackground = false; }
-      if (turn != drawnTurn) {                       // stopped = no redraw
-        drawVinyl(turn);                             // also blanks the corners, so...
-        drawSignature();                             // ...put the signature back on top
+    if (mode == RECORD) {
+      if (needsBackground) {
+        drawLabel();
+        drawVinyl(turn, true);
+        drawSignature();
         drawnTurn = turn;
+        needsBackground = false;
+      }
+      if (turn != drawnTurn) {                       // stopped = no redraw
+        drawVinyl(turn, false);
+        drawnTurn = turn;
+      }
+    } else if (mode == CLOCK) {
+      time_t t = time(nullptr);
+      if (needsBackground) {
+        panel->clearScreen();                        // wipes whatever message was up
+        drawSignature();
+      }
+      if (needsBackground || t != drawnSec) {        // once a second is plenty
+        drawClock(t);
+        drawnSec = t;
+        needsBackground = false;
       }
     }
     xSemaphoreGive(lock);
@@ -243,7 +329,16 @@ void vinylCoverDone() {
   xSemaphoreTake(lock, portMAX_DELAY);
   memcpy(label, next, sizeof(label));
   needsBackground = true;                            // new label (and full redraw)
-  active = true;
+  mode = RECORD;
+  xSemaphoreGive(lock);
+}
+
+void vinylShowClock() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (mode != CLOCK) {
+    needsBackground = true;
+    mode = CLOCK;
+  }
   xSemaphoreGive(lock);
 }
 
@@ -251,6 +346,14 @@ void vinylSetPlaying(bool p) { playing = p; }
 
 void vinylStop() {
   xSemaphoreTake(lock, portMAX_DELAY);               // waits out a frame mid-draw
-  active = false;
+  mode = OFF;
+  xSemaphoreGive(lock);
+}
+
+// brightness lives in the same memory the frames are drawn into, so changing it while a
+// frame is half drawn can leave stray lit pixels. same lock as drawing
+void vinylSetBrightness(uint8_t b) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  panel->setBrightness8(b);
   xSemaphoreGive(lock);
 }

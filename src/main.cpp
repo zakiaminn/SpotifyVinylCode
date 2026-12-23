@@ -7,16 +7,22 @@
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include <TJpg_Decoder.h>
 #include <Preferences.h>
+#include <atomic>
 #include "secrets.h"
 #include "panel_pins.h"
 #include "vinyl.h"
 
 #define LED_PIN 2
-#define BOOT_BTN 0                // onboard BOOT button (GPIO0)
+#define BOOT_BTN 0                // onboard BOOT button (GPIO0), only reachable with the back off
+#define SIDE_BTN 32               // 16 mm button on the side of the case, wired D32 -> GND
+#define TAP_MAX_MS  1000          // let go before this = a tap (screen on/off)
+#define HOLD_MS     3000          // hold this long = setup portal. in between does nothing
 #define AP_NAME  "Vinyl-Setup"    // the hotspot name she'll see on her phone
 
 #define PANEL_SIZE 64
 #define BRIGHTNESS 60             // 0-255. capped: looks better + less power draw
+#define TIMEZONE "GMT0BST,M3.5.0/1,M10.5.0"   // UK, switches to BST and back by itself
+#define PAUSED_CLOCK_MS 60000UL   // paused this long = show the clock instead (1 min)
 #define MAX_ART_BYTES 60000       // Spotify's 64px art is ~2-5KB, this is a safety cap
 
 // ---- token state ----
@@ -32,8 +38,12 @@ const unsigned long POLL_EVERY_MS = 5000;
 
 // ---- display state ----
 MatrixPanel_I2S_DMA *panel = nullptr;
+bool screenOn = true;             // a tap turns it off. not saved, so a power cut brings it back
 String pendingArtUrl;             // art the last poll asked for
 String shownArtUrl;               // art currently on the panel
+bool idle = false;                // last poll said nothing's playing -> clock
+bool clockShown = false;
+unsigned long lastPlaying = 0;
 
 void startPanel() {
   HUB75_I2S_CFG::i2s_pins pins = {
@@ -60,7 +70,8 @@ void showMessage(const char *l1, const char *l2 = "", const char *l3 = "",
     panel->setCursor((PANEL_SIZE - (int)strlen(lines[i]) * 6) / 2, 18 + i * 10);
     panel->print(lines[i]);
   }
-  shownArtUrl = "";               // art needs redrawing after this
+  shownArtUrl = "";               // art (or the clock) needs redrawing after this
+  clockShown = false;
 }
 
 // TJpg_Decoder hands us the image in small blocks, the vinyl renderer shrinks them
@@ -118,6 +129,7 @@ void showArt(const String &url) {
   free(jpg);
   vinylCoverDone();               // becomes the record's centre label
   shownArtUrl = url;
+  clockShown = false;
   Serial.printf("art: loaded %dx%d (1/%d), free heap %u\n", w, h, scale, ESP.getFreeHeap());
 }
 
@@ -164,29 +176,63 @@ void startWiFi() {
     ESP.restart();
   }
   WiFi.setAutoReconnect(true);
+  configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");   // sets the clock, then keeps it right in the background
   Serial.printf("WiFi connected. IP: %s\n", WiFi.localIP().toString().c_str());
 }
 
-//hold boot for 3 sec
-void checkForPortalRequest() {
-  static unsigned long pressedSince = 0;
-  if (digitalRead(BOOT_BTN) == LOW) {                 // button pressed (active-low)
-    if (pressedSince == 0) pressedSince = millis();
-    else if (millis() - pressedSince > 3000) {
-      Serial.printf("\nBOOT held 3s → opening setup portal \"%s\".\n", AP_NAME);
-      Serial.println("Join that WiFi network on your phone to reconfigure.");
-      WiFiManager wm;
-      configurePortal(wm);
-      showMessage("Join WiFi", "Vinyl-", "Setup");
-      wm.startConfigPortal(AP_NAME);                  // blocks until done/timeout
-      Serial.println("Portal closed — resuming.");
-      panel->clearScreen();                           // art redraws on the next poll
-      accessToken = "";                               // re-auth after any change
-      pressedSince = 0;
+// either button works: the side one, or BOOT if the back is off. both read LOW when pressed.
+// the side one isn't on GPIO0, so holding it while plugging in can't trip download mode
+bool setupButtonDown() {
+  return digitalRead(SIDE_BTN) == LOW || digitalRead(BOOT_BTN) == LOW;
+}
+
+// the buttons get read in their own little task every 10 ms, so a quick tap still counts
+// while loop() is stuck waiting on Spotify. it only raises these, loop() acts on them
+std::atomic<bool> tapped{false}, held{false};
+
+void buttonTask(void *) {
+  bool down = false;              // settled state
+  int  flips = 0;                 // reads in a row that disagree with it
+  unsigned long downAt = 0;
+  bool fired = false;             // the hold already went off for this press
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+    bool raw = setupButtonDown();
+    flips = (raw != down) ? flips + 1 : 0;
+    if (flips >= 3) {             // steady for 30 ms, so contact bounce doesn't count
+      down = raw;
+      flips = 0;
+      if (down) { downAt = millis(); fired = false; }
+      else if (!fired && millis() - downAt < TAP_MAX_MS) tapped = true;
     }
-  } else {
-    pressedSince = 0;                                 // released before 3s
+    if (down && !fired && millis() - downAt >= HOLD_MS) { held = true; fired = true; }
   }
+}
+
+void setScreen(bool on) {
+  screenOn = on;
+  vinylSetBrightness(on ? BRIGHTNESS : 0);  // Spotify keeps updating behind it, so the cover's current when it's back
+  Serial.printf("screen: %s\n", on ? "on" : "off");
+}
+
+void openSetupPortal() {
+  Serial.printf("\nButton held 3s → opening setup portal \"%s\".\n", AP_NAME);
+  Serial.println("Join that WiFi network on your phone to reconfigure.");
+  if (!screenOn) setScreen(true);                   // she needs to see "Join WiFi"
+  WiFiManager wm;
+  configurePortal(wm);
+  showMessage("Join WiFi", "Vinyl-", "Setup");
+  wm.startConfigPortal(AP_NAME);                    // blocks until done/timeout
+  Serial.println("Portal closed — resuming.");
+  panel->clearScreen();                             // art redraws on the next poll
+  accessToken = "";                                 // re-auth after any change
+  tapped = false;                                   // presses while it was open don't count
+  held = false;
+}
+
+void handleButtons() {
+  if (held.exchange(false)) openSetupPortal();
+  if (tapped.exchange(false)) setScreen(!screenOn);
 }
 
 bool refreshAccessToken() {
@@ -255,6 +301,9 @@ void pollNowPlaying() {
       if (better) { best = h; art = img["url"] | ""; }
     }
     pendingArtUrl = art;
+    if (playing) lastPlaying = millis();
+    // no art = podcast or local file. Spotify can also report "paused" for ages, so that times out
+    idle = pendingArtUrl == "" || (!playing && millis() - lastPlaying >= PAUSED_CLOCK_MS);
     digitalWrite(LED_PIN, playing ? HIGH : LOW);
     vinylSetPlaying(playing);
     Serial.println("╭──────── NOW PLAYING ────────");
@@ -266,6 +315,7 @@ void pollNowPlaying() {
     vinylSetPlaying(false);
     Serial.println("Nothing playing — open Spotify and press play.");
     pendingArtUrl = "";
+    idle = true;
   } else if (code == 401) {
     accessToken = "";             // force a refresh next loop
   } else {
@@ -278,6 +328,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BOOT_BTN, INPUT_PULLUP);
+  pinMode(SIDE_BTN, INPUT_PULLUP);  // reads HIGH with nothing wired, so this is safe before the button's in
   delay(1000);
   Serial.println("\n=== Spotify Vinyl — display build ===");
   startPanel();                   // before WiFi, so its DMA buffers get memory first
@@ -290,15 +341,18 @@ void setup() {
   showMessage("made with", "love,", "- z", 230, 90, 110);   // shown every power-up
   delay(4000);
   startWiFi();
+  // started last so presses during the startup message or first WiFi setup don't pile up.
+  // core 1 with the main loop, the record animation has core 0 to itself
+  xTaskCreatePinnedToCore(buttonTask, "buttons", 2048, nullptr, 2, nullptr, 1);
 }
 
 void loop() {
-  checkForPortalRequest();                                     // hold BOOT 3s to reconfigure
+  handleButtons();                                             // tap = screen on/off, hold 3s = setup
   if (WiFi.status() != WL_CONNECTED) { delay(500); return; }   // auto-reconnect handles it
   if (refreshToken == "" || spotifyRejected) {                 // nothing to do until relinked
     static bool told = false;
     if (!told && refreshToken == "") {
-      Serial.println("spotify: not linked. Hold BOOT 3s, join Vinyl-Setup, paste the code under Setup.");
+      Serial.println("spotify: not linked. Hold the side button 3s, join Vinyl-Setup, paste the code under Setup.");
       showMessage("Spotify", "not", "linked");
       told = true;
     }
@@ -312,9 +366,10 @@ void loop() {
     lastPoll = millis();
     pollNowPlaying();
     // fetch art after the poll's connection is closed, so only one TLS session is open
-    if (pendingArtUrl != shownArtUrl) {
-      if (pendingArtUrl == "") { vinylStop(); panel->clearScreen(); shownArtUrl = ""; }
-      else showArt(pendingArtUrl);
+    if (idle) {
+      if (!clockShown) { vinylShowClock(); shownArtUrl = ""; clockShown = true; Serial.println("clock: on"); }
+    } else if (pendingArtUrl != shownArtUrl) {
+      showArt(pendingArtUrl);
     }
   }
 }
